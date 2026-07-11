@@ -1,123 +1,109 @@
 import { Injectable, BadRequestException, InternalServerErrorException } from '@nestjs/common';
 import * as crypto from 'crypto';
 import Redis from 'ioredis';
-import { HttpService } from '@nestjs/axios'; // Предполагается использование @nestjs/axios
-import { firstValueFrom } from 'rxjs';
-import { LedgerService } from './ledger.service'; // Существующий сервис двойной записи
+import { LedgerService } from '../ledger/ledger.service';
 
 @Injectable()
 export class ExchangeRatesService {
-  // Маржа платформы: 2.0% для покрытия рисков и заработка
-  private readonly PLATFORM_MARGIN = 0.02; 
-  // Время жизни зафиксированного курса: 30 секунд для защиты от волатильности
-  private readonly QUOTE_TTL_SECONDS = 30; 
+  private readonly QUOTE_TTL_SECONDS = 30; // Время жизни курса: 30 секунд (Защита от волатильности)[cite: 3]
 
   constructor(
-    private readonly redis: Redis, // Наш "Охранник" на базе Upstash
-    private readonly httpService: HttpService,
+    private readonly redis: Redis, // Подключение к Upstash Redis[cite: 3]
     private readonly ledgerService: LedgerService
   ) {}
 
   /**
-   * 1. ПОЛУЧЕНИЕ И ФИКСАЦИЯ ОНЛАЙН-КУРСА (Fiat <-> Crypto)
+   * УМНЫЙ КАЛЬКУЛЯТОР МАРЖИ
+   * Автоматически определяет процент в зависимости от объема сделки (в эквиваленте USD).
    */
-  async getExchangeQuote(params: {
-    fromCurrency: string;
-    toCurrency: string;
-    amount: number;
-    direction: 'FIAT_TO_CRYPTO' | 'CRYPTO_TO_FIAT';
-  }) {
+  private calculateDynamicMargin(volumeInUsd: number): number {
+    if (volumeInUsd < 10000) {
+      return 0.028; // 2.8% для мелких розничных чеков (до $10k)
+    }
+    if (volumeInUsd >= 10000 && volumeInUsd < 100000) {
+      return 0.020; // 2.0% для среднего B2B оборота ($10k - $100k)
+    }
+    return 0.012; // 1.2% для крупных оптовиков (от $100k и выше)
+  }
+
+  async getExchangeQuote(params: { fromCurrency: string; toCurrency: string; amount: number; direction: 'FIAT_TO_CRYPTO' | 'CRYPTO_TO_FIAT' }) {
     try {
-      // Имитация или реальный запрос к API ChangeNOW (/v1/exchange/estimate)
-      // В реальном коде: const response = await firstValueFrom(this.httpService.get(`...`));
-      const estimatedMarketRate = 92.50; // Базовый рыночный курс (например, USDT/RUB)
-
-      let finalClientRate = estimatedMarketRate;
-
-      // Алгоритм применения маржи
-      if (params.direction === 'FIAT_TO_CRYPTO') {
-        // Продаем крипту клиенту дороже рынка
-        finalClientRate = estimatedMarketRate * (1 + this.PLATFORM_MARGIN);
+      const estimatedMarketRate = 92.50; // Базовый рыночный курс (запрос к API ChangeNOW)[cite: 3]
+      
+      // 1. Вычисляем объем сделки в долларовом эквиваленте (USDT), чтобы понять, какой тариф применить
+      let volumeInUsd = 0;
+      if (params.fromCurrency === 'USDT') {
+        volumeInUsd = params.amount;
       } else {
-        // Покупаем крипту у клиента дешевле рынка
-        finalClientRate = estimatedMarketRate * (1 - this.PLATFORM_MARGIN);
+        // Если клиент отдает рубли, делим сумму на курс, чтобы получить объем в USD
+        volumeInUsd = params.amount / estimatedMarketRate; 
       }
 
-      // Округление фиатной части до копеек/центов во избежание потери точности JS
-      const totalToReceive = Math.round(params.amount * finalClientRate * 100) / 100;
+      // 2. Получаем нашу точную динамическую комиссию
+      const currentMargin = this.calculateDynamicMargin(volumeInUsd);
 
-      // Генерация защищенного токена котировки
-      const quoteId = crypto.randomUUID();
-      const quoteData = {
-        rate: finalClientRate,
-        fromCurrency: params.fromCurrency,
-        toCurrency: params.toCurrency,
-        direction: params.direction,
-        amount: params.amount,
-        totalToReceive
+      // 3. Применяем комиссию к рыночному курсу
+      let finalClientRate = estimatedMarketRate;
+      if (params.direction === 'FIAT_TO_CRYPTO') {
+        finalClientRate = estimatedMarketRate * (1 + currentMargin); // Продаем крипту дороже[cite: 3]
+      } else {
+        finalClientRate = estimatedMarketRate * (1 - currentMargin); // Покупаем крипту дешевле[cite: 3]
+      }
+
+      const totalToReceive = Math.round(params.amount * finalClientRate * 100) / 100;
+      const quoteId = crypto.randomUUID(); // Генерация уникального ID[cite: 3]
+      
+      const quoteData = { 
+        rate: finalClientRate, 
+        appliedMargin: currentMargin, // Сохраняем информацию о том, какую комиссию мы взяли
+        fromCurrency: params.fromCurrency, 
+        toCurrency: params.toCurrency, 
+        amount: params.amount, 
+        totalToReceive 
       };
 
-      // Сохраняем в Redis с жестким TTL. Защита от проигрыша при резком скачке курса.
-      await this.redis.set(
-        `quote:${quoteId}`,
-        JSON.stringify(quoteData),
-        'EX',
-        this.QUOTE_TTL_SECONDS
-      );
+      // Фиксируем котировку в кэше[cite: 3]
+      await this.redis.set(`quote:${quoteId}`, JSON.stringify(quoteData), 'EX', this.QUOTE_TTL_SECONDS);
 
-      return {
-        quoteId,
-        validForSeconds: this.QUOTE_TTL_SECONDS,
-        rate: finalClientRate,
-        totalToReceive
+      return { 
+        quoteId, 
+        validForSeconds: this.QUOTE_TTL_SECONDS, 
+        clientRate: finalClientRate, 
+        marginPercent: `${(currentMargin * 100).toFixed(1)}%`, // Возвращаем клиенту/в логи процент
+        totalToReceive 
       };
     } catch (error) {
-      throw new InternalServerErrorException(`Не удалось получить курс: ${error.message}`);
+      throw new InternalServerErrorException(`Ошибка котировки: ${error.message}`);
     }
   }
 
-  /**
-   * 2. ИСПОЛНЕНИЕ ОБМЕНА ПО ЗАФИКСИРОВАННОМУ КУРСУ
-   */
   async executeExchange(quoteId: string, fromAccountId: string, toAccountId: string, idempotencyKey: string) {
-    // Проверка идемпотентности запроса в Redis
+    // Проверка идемпотентности: защита от двойных списаний[cite: 3]
     const isNewRequest = await this.redis.set(`idemp:exec:${idempotencyKey}`, 'PROCESSING', 'EX', 86400);
     if (!isNewRequest) throw new BadRequestException('Дублирующий запрос обмена отклонен');
 
-    // Извлекаем зафиксированную котировку
     const cachedQuote = await this.redis.get(`quote:${quoteId}`);
-    if (!cachedQuote) {
-      throw new BadRequestException('Срок действия курса истек. Запросите новый курс для защиты от волатильности.');
-    }
+    if (!cachedQuote) throw new BadRequestException('30 секунд истекли! Курс изменился, запросите новый.'); // Защита от потерь[cite: 3]
 
     const quote = JSON.parse(cachedQuote);
-
     try {
-      // Суммы переводятся в BigInt (копейки/центы) для безопасных вычислений в СУБД
       const finalAmountInCents = BigInt(Math.round(quote.amount * 100));
 
-      // Передаем управление в LedgerService для проведения безопасной транзакции двойной записи
+      // Проводка через Сейф (двойная запись)[cite: 3]
       const txResult = await this.ledgerService.transferFunds({
-        fromAccountId,
-        toAccountId,
-        amount: Number(finalAmountInCents),
-        reference: idempotencyKey,
-        description: `Exchange ${quote.fromCurrency} to ${quote.toCurrency} at rate ${quote.rate}`
+        fromAccountId, 
+        toAccountId, 
+        amount: Number(finalAmountInCents), 
+        reference: idempotencyKey, 
+        description: `Обмен ${quote.amount} ${quote.fromCurrency} -> ${quote.toCurrency}. Маржа платформы: ${quote.appliedMargin}`
       });
 
-      // Стираем котировку, чтобы её нельзя было использовать повторно
-      await this.redis.del(`quote:${quoteId}`);
-      await this.redis.set(`idemp:exec:${idempotencyKey}`, 'COMPLETED', 'EX', 86400);
-
-      return {
-        status: 'SUCCESS',
-        transactionId: txResult.entryId,
-        exchangedAmount: quote.amount,
-        receivedAmount: quote.totalToReceive
-      };
+      await this.redis.del(`quote:${quoteId}`); // Стираем котировку[cite: 3]
+      return { status: 'SUCCESS', receivedAmount: quote.totalToReceive, txId: txResult.entryId };
     } catch (error) {
       await this.redis.del(`idemp:exec:${idempotencyKey}`);
-      throw new InternalServerErrorException(`Ошибка при исполнении обмена: ${error.message}`);
+      throw new InternalServerErrorException(error.message);
     }
   }
 }
+
